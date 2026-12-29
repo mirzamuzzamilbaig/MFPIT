@@ -50,7 +50,7 @@ def main():
     A("--model", choices=("mfpit", "unet", "cnnlstm"), default="mfpit"); A("--fusion", choices=("skip", "concat", "mfca"), default="skip")
     A("--physics", choices=("none", "aux", "coupled"), default="aux"); A("--lam_p", type=float, default=0.1); A("--lam_t", type=float, default=0.1)
     A("--batch", type=int, default=8); A("--epochs", type=int, default=20); A("--lr", type=float, default=5e-4); A("--seed", type=int, default=0)
-    A("--threads", type=int, default=0); a = a.parse_args()
+    A("--minutes", type=float, default=1e9, help="stop after the last epoch that fits; the next call continues"); A("--threads", type=int, default=0); a = a.parse_args()
     if a.threads: torch.set_num_threads(a.threads)
     random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
     if a.model != "mfpit": a.physics, a.lam_t = "none", 0.0
@@ -75,7 +75,10 @@ def main():
     if ck.exists():                                             # continue a run that was interrupted
         s = torch.load(ck, weights_only=False, map_location="cpu"); net.load_state_dict(s["net"]); opt.load_state_dict(s["opt"]); dl.generator.set_state(s["gen"]); torch.set_rng_state(s["rng"])
         best, hist, keep, start = s["best"], s["hist"], s["keep"], len(s["hist"])
+    t_run = time.time()
     for ep in range(start, a.epochs):
+        done = ep - start
+        if done and (time.time() - t_run) * (done + 1) / done > a.minutes * 60: return print(name, "paused after epoch", ep - 1)
         net.train(); tot = 0
         for k, q in enumerate(dl):
             for g in opt.param_groups: g["lr"] = rate(ep * len(dl) + k)

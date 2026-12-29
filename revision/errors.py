@@ -12,7 +12,8 @@ def main():
     a = argparse.ArgumentParser(); a.add_argument("--data", type=Path, required=True); a.add_argument("--labels", type=Path, required=True); a.add_argument("--results", type=Path, required=True); a = a.parse_args()
     lab = np.load(a.labels); S = json.load(open(a.results / "summary.json")); L = {y: np.load(a.data / f"{y}.npz") for y in (TEST[0] - 1, *TEST)}
     M = {"last_year": [(.5, {y: L[y - 1]["y"] for y in TEST})]}
-    for k, m in pickle.load(open(a.results / "trees.cache", "rb")).items(): M[k] = [(S[k]["thresholds"][0], m)]
+    for i, t in enumerate(pickle.load(open(a.results / "trees.cache", "rb"))):
+        for k, m in t.items(): M.setdefault(k, []).append((S[k]["thresholds"][i], m))
     for f in sorted(a.results.glob("*.npz")):
         z = np.load(f); M.setdefault(f.stem.rsplit("_s", 1)[0], []).append((float(z["threshold"]), {y: z[str(y)] for y in TEST}))
     out = {}

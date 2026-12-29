@@ -33,16 +33,16 @@ def boot(cs, n=1000, seed=0):
     return np.percentile(s[:, 0] / np.maximum(s[:, 1], 1), [2.5, 97.5]).round(4).tolist()
 
 
-def tree_baselines(data, L, st, n=200000):
+def tree_baselines(data, L, st, seed, n=200000):
     from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
     def feats(y, sel=None):
         x = np.load(data / f"{y}.npz")["x"]; x = np.nan_to_num((x - np.array(st["mean"])[None, :, None, None]) / np.array(st["std"])[None, :, None, None]).astype("float32")
         x = x.reshape(156, -1).T; return x if sel is None else x[sel]
-    r = np.random.default_rng(0); X, Y = [], []
+    r = np.random.default_rng(seed); X, Y = [], []
     for y in TRAIN:
         ok = np.flatnonzero(L[y][1].ravel() > 0); s = r.choice(ok, min(n // len(TRAIN), len(ok)), False); X.append(feats(y, s)); Y.append(L[y][0].ravel()[s] > 0)
     X, Y = np.concatenate(X), np.concatenate(Y); out = {}
-    for name, m in (("random_forest", RandomForestClassifier(200, max_depth=20, min_samples_leaf=5, n_jobs=-1, random_state=0)), ("gbdt", HistGradientBoostingClassifier(max_iter=300, random_state=0))):
+    for name, m in (("random_forest", RandomForestClassifier(200, max_depth=20, min_samples_leaf=5, n_jobs=-1, random_state=seed)), ("gbdt", HistGradientBoostingClassifier(max_iter=300, random_state=seed))):
         m.fit(X, Y); out[name] = {y: m.predict_proba(feats(y))[:, 1].reshape(SHAPE) for y in (*VAL, *TEST, 2022) if (data / f"{y}.npz").exists()}
     return out
 
@@ -56,17 +56,17 @@ def main():
     preds = defaultdict(list)                                    # configuration -> [(threshold, {year: map})]
     n = sum(L[y][1] for y in TRAIN); clim = np.where(n > 0, sum(L[y][0] * L[y][1] for y in TRAIN) / np.maximum(n, 1), 0)
     cache = a.results / "trees.cache"
-    if not cache.exists(): pickle.dump(tree_baselines(a.data, L, st), open(cache, "wb"))
+    if not cache.exists(): pickle.dump([tree_baselines(a.data, L, st, i) for i in range(3)], open(cache, "wb"))
     trees = pickle.load(open(cache, "rb"))
-    base = {"climatology": {y: clim for y in (*VAL, *TEST, 2022)}, "last_year": {y: L[y - 1][0] for y in (*VAL, *TEST, 2022)}, **trees}
-    for k, m in base.items():
+    base = {"climatology": {y: clim for y in (*VAL, *TEST, 2022)}, "last_year": {y: L[y - 1][0] for y in (*VAL, *TEST, 2022)}}
+    for k, m in [*base.items(), *[(k, m) for t in trees for k, m in t.items()]]:
         t = best_threshold(np.concatenate([m[y][L[y][1] > 0] for y in VAL]), np.concatenate([L[y][0][L[y][1] > 0] for y in VAL]) > 0)[0]; preds[k].append((t, m))
     for f in sorted(a.results.glob("*.npz")):
         z = np.load(f); preds[re.sub(r"_s\d+$", "", f.stem)].append((float(z["threshold"]), {int(k): z[k] for k in z.files if k != "threshold"}))
     flood = None
     if a.flood:
         with rasterio.open(a.flood) as d: fl, w21 = d.read(1), d.read(2)
-        every = np.maximum(L[2021][1], (w21 >= .5)).astype(float); flood = {"water_or_flood_2022": ((fl + w21 >= .5).astype(float), every), "new_flood_only": ((fl >= .5).astype(float), ((w21 < .5) & (every > 0)).astype(float))}
+        every = np.maximum(L[2021][1], (w21 >= .5)).astype(float); flood = {"water_2021": ((w21 >= .5).astype(float), (w21 >= .5).astype(float)), "water_or_flood_2022": ((fl + w21 >= .5).astype(float), every), "new_flood_only": ((fl >= .5).astype(float), ((w21 < .5) & (every > 0)).astype(float))}
     def change(p, t, y):                                        # does the map find the cells that differ from last year's label?
         v = (L[y][1] > 0) & (L[y - 1][1] > 0); h, now, was = (p > t)[v], L[y][0][v] > 0, L[y - 1][0][v] > 0
         d, r = h != was, now != was; tp = (d & r).sum()

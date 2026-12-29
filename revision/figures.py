@@ -9,9 +9,9 @@ from matplotlib.patches import Patch
 
 INK, MUTE, BLUE, GREY = "#0b0b0b", "#52514e", "#2a78d6", "#8a8984"
 plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 7.5, "axes.edgecolor": "#c3c2b7", "axes.labelcolor": MUTE, "xtick.color": MUTE, "ytick.color": INK, "axes.spines.top": False, "axes.spines.right": False, "pdf.fonttype": 42})
-A = "mfpit_concat_"
+A = "mfpit_skip_"
 NAMES = [("last_year", "Last year's map"), ("climatology", "Climatology"), ("random_forest", "Random forest"), ("gbdt", "Gradient boosting"), ("unet_-_none_lp0_lt0.0_b8", "U-Net"), ("cnnlstm_-_none_lp0_lt0.0_b8", "CNN-LSTM"),
-         (A + "none_lp0_lt0.1_b8", "MFPIT, no physics"), (A + "aux_lp0.1_lt0.1_b8", "MFPIT, auxiliary"), (A + "coupled_lp0.1_lt0.1_b8", "MFPIT, coupled"), (A + "aux_lp0.1_lt0.0_b8", "MFPIT, auxiliary,\nno smoothness")]
+         ("mfpit_concat_none_lp0_lt0.1_b8", "MFPIT without skips,\nno physics"), (A + "none_lp0_lt0.1_b8", "MFPIT, no physics"), (A + "aux_lp0.1_lt0.1_b8", "MFPIT, auxiliary"), (A + "coupled_lp0.1_lt0.1_b8", "MFPIT, coupled")]
 
 
 def scores(S, out):
@@ -33,8 +33,8 @@ def maps(S, a, out):
     trees = pickle.load(open(a.results / "trees.cache", "rb")); z = np.load(a.data / "2021.npz")
     with rasterio.open(a.flood) as d: fl, w21, b = d.read(1), d.read(2), d.bounds
     ref = fl + w21 >= .5; valid = (z["valid"] > 0) | (w21 >= .5)
-    P = [("Last year's map (2021)", z["y"] > 0), ("Random forest", trees["random_forest"][2022] > S["random_forest"]["thresholds"][0])]
-    for k, n in ((NAMES[4]), (NAMES[7])):
+    P = [("Last year's map (2021)", z["y"] > 0), ("Random forest (run 1)", trees[0]["random_forest"][2022] > S["random_forest"]["thresholds"][0])]
+    for k, n in (NAMES[4], NAMES[7]):
         g = sorted(a.results.glob(k + "_s0.npz"))
         if g: q = np.load(g[0]); P.append((n + " (run 1)", q["2022"] > q["threshold"]))
     f, ax = plt.subplots(1, len(P), figsize=(7.2, 4.1), sharey=True); C = ["#efeee9", "#2a78d6", "#e34948", "#eda100", "#b9c4cc"]
