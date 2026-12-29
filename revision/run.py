@@ -1,9 +1,9 @@
 """Train one configuration with one seed and save full-map probabilities.
 
-Uses a graphics card when PyTorch finds one. Every neural model gets the same optimiser, batch size, epoch cap, patience and loss, unless the option is the thing being tested.
+Uses a graphics card when PyTorch finds one. Every neural model gets the same optimiser, batch size, learning-rate schedule, number of epochs and loss, unless the option is the thing being tested.
   python revision/run.py --model mfpit --fusion concat --physics aux --seed 0
 """
-import argparse, json, random, sys, time
+import argparse, json, math, random, sys, time
 from pathlib import Path
 import numpy as np, torch
 from torch.utils.data import DataLoader
@@ -46,9 +46,9 @@ def pooled(maps, ds):
 def main():
     a = argparse.ArgumentParser(); A = a.add_argument
     A("--data", type=Path, default=HERE.parent / "data/revised"); A("--out", type=Path, default=HERE / "results")
-    A("--model", choices=("mfpit", "unet", "cnnlstm"), default="mfpit"); A("--fusion", choices=("concat", "mfca"), default="concat")
+    A("--model", choices=("mfpit", "unet", "cnnlstm"), default="mfpit"); A("--fusion", choices=("skip", "concat", "mfca"), default="skip")
     A("--physics", choices=("none", "aux", "coupled"), default="aux"); A("--lam_p", type=float, default=0.1); A("--lam_t", type=float, default=0.1)
-    A("--batch", type=int, default=8); A("--epochs", type=int, default=30); A("--patience", type=int, default=5); A("--seed", type=int, default=0)
+    A("--batch", type=int, default=8); A("--epochs", type=int, default=20); A("--lr", type=float, default=5e-4); A("--seed", type=int, default=0)
     A("--threads", type=int, default=0); a = a.parse_args()
     if a.threads: torch.set_num_threads(a.threads)
     random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
@@ -64,27 +64,28 @@ def main():
     frac = np.array([[float((d[2] * d[3])[r:r + PATCH, c:c + PATCH].sum() / d[3][r:r + PATCH, c:c + PATCH].sum().clamp(min=1)) for r, c in TILES] for d in tr.d.values()])
     am, sd = torch.tensor(frac.mean(0)).float(), torch.tensor(np.maximum(frac.std(0), 0.01)).float()     # per-tile training climatology
     net.to(DEV, memory_format=torch.channels_last); pw, am, sd = pw.to(DEV), am.to(DEV), sd.to(DEV)
-    opt = torch.optim.AdamW(net.parameters(), 1e-4, weight_decay=1e-2)
+    opt = torch.optim.AdamW(net.parameters(), a.lr, weight_decay=1e-2)
     dl = DataLoader(tr, a.batch, shuffle=True, generator=torch.Generator().manual_seed(a.seed))
-    best, wait, hist, t0, keep, start = -1, 0, [], time.time(), None, 0
+    best, hist, t0, keep, start = -1, [], time.time(), None, 0
+    total = a.epochs * len(dl); warm = len(dl)                  # one epoch of linear warm-up, then cosine decay to 1 % of the peak rate
+    rate = lambda i: a.lr * ((i + 1) / warm if i < warm else 0.01 + 0.99 * (1 + math.cos(math.pi * (i - warm) / (total - warm))) / 2)
     a.out.mkdir(parents=True, exist_ok=True); ck = a.out / f"{name}.resume"
     if (a.out / f"{name}.json").exists(): return print(name, "already finished")
     if ck.exists():                                             # continue a run that was interrupted
         s = torch.load(ck, weights_only=False, map_location="cpu"); net.load_state_dict(s["net"]); opt.load_state_dict(s["opt"]); dl.generator.set_state(s["gen"]); torch.set_rng_state(s["rng"])
-        best, wait, hist, keep, start = s["best"], s["wait"], s["hist"], s["keep"], len(s["hist"])
+        best, hist, keep, start = s["best"], s["hist"], s["keep"], len(s["hist"])
     for ep in range(start, a.epochs):
-        if wait >= a.patience: break
         net.train(); tot = 0
-        for q in dl:
+        for k, q in enumerate(dl):
+            for g in opt.param_groups: g["lr"] = rate(ep * len(dl) + k)
             x, y, v, b, t = (i.to(DEV) for i in q)
             o = forward(net, wrap, x)
             l = loss_fn(o[0], y, v, o[1], o[2], b, x[:, :, 2].mean((-1, -2)), am[t], sd[t], a.physics, a.lam_p, a.lam_t, pw)
             opt.zero_grad(); l.backward(); opt.step(); tot += l.item()
         thr, iou = best_threshold(*pooled(predict(net, va, wrap), va)); hist.append((tot / len(dl), iou, thr))
         print(name, ep, hist[-1], f"{time.time() - t0:.0f}s", flush=True)
-        if iou > best: best, wait, keep = iou, 0, (ep, thr, {k: w.detach().cpu().clone() for k, w in net.state_dict().items()})
-        else: wait += 1
-        tmp = ck.with_suffix(".tmp"); torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), gen=dl.generator.get_state(), rng=torch.get_rng_state(), best=best, wait=wait, hist=hist, keep=keep), tmp); tmp.replace(ck)
+        if iou > best: best, keep = iou, (ep, thr, {k: w.detach().cpu().clone() for k, w in net.state_dict().items()})
+        tmp = ck.with_suffix(".tmp"); torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), gen=dl.generator.get_state(), rng=torch.get_rng_state(), best=best, hist=hist, keep=keep), tmp); tmp.replace(ck)
     net.load_state_dict(keep[2])
     te = Years(a.data, [y for y in (*TEST, 2022, 2023) if (a.data / f"{y}.npz").exists()]); maps = predict(net, te, wrap)
     te.years = [y for y in TEST if y in maps]; p, y = pooled(maps, te); h = p > keep[1]

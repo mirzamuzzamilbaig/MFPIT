@@ -1,6 +1,7 @@
 """MFPIT with every component switchable, so each claimed contribution can be tested on its own.
 
 fusion  'concat' : what models/MFPIT_Model.py does (and what produced the published numbers)
+        'skip'   : concat, plus skip connections from the encoder to the decoder (shown in the submitted figure, absent from the published code)
         'mfca'   : the cross-attention described in the paper but absent from the published code
 physics 'none'   : no water-balance term
         'aux'    : published term. A side head predicts P-ET-R from P, ET, soil and R. It never sees the water map.
@@ -30,19 +31,44 @@ class CrossAttention(nn.Module):
         return self.att(self.nq(q), k, k, need_weights=False)[0].transpose(1, 2).view_as(fine)
 
 
+class SkipDecoder(FusionDecoder):
+    """FusionDecoder that also receives the encoder features at full and half tile resolution (mean and maximum over the 12 months)."""
+    def __init__(self):
+        super().__init__()
+        self.join2 = nn.Sequential(nn.Conv2d(64 + 256, 64, 3, padding=1), nn.BatchNorm2d(64), nn.ReLU(inplace=True))
+        self.join1 = nn.Sequential(nn.Conv2d(32 + 128, 32, 3, padding=1), nn.BatchNorm2d(32), nn.ReLU(inplace=True))
+
+    def forward(self, x, s1, s2):
+        x = self.conv1(self.up1(self.fusion_proj(x)))
+        x = self.conv2(self.join2(torch.cat([self.up2(x), s2], 1)))
+        x = self.conv3(self.join1(torch.cat([self.up3(x), s1], 1)))
+        return self.head(self.mc_dropout(x))
+
+
 class MFPITRev(nn.Module):
     def __init__(self, fusion="concat"):
         super().__init__()
-        self.spatial, self.temporal, self.physics, self.decoder = SpatialEncoder(13), TemporalTransformer(), PhysicsBranch(), FusionDecoder()
+        self.spatial, self.temporal, self.physics, self.decoder = SpatialEncoder(13), TemporalTransformer(), PhysicsBranch(), SkipDecoder() if fusion == "skip" else FusionDecoder()
+        self.skip = fusion == "skip"
         self.cross = CrossAttention() if fusion == "mfca" else None
 
     def forward(self, x):
         B, T, C, H, W = x.shape
-        e = self.spatial(x.flatten(0, 1))[0]; e = e.view(B, T, *e.shape[1:])
+        z, skips = x.flatten(0, 1), []
+        if self.skip:                                           # same encoder; keep the first two stages before pooling
+            for i, enc in enumerate((self.spatial.enc1, self.spatial.enc2, self.spatial.enc3)):
+                z = enc[:3](z)
+                if i < 2:                                       # channels-last layout: about three times faster on a CPU
+                    _, C1, h1, w1 = z.shape; m = z.permute(0, 2, 3, 1).reshape(B, T, h1, w1, C1)
+                    skips.append(torch.cat([m.mean(1), m.max(1)[0]], -1).permute(0, 3, 1, 2))
+                z = enc[3:](z)
+            e = z
+        else: e = self.spatial(z)[0]
+        e = e.view(B, T, *e.shape[1:])
         h = self.temporal(e.mean((-1, -2))); s = e.mean(1)
         emb, storage = self.physics(x[:, :, CLIMATE].mean(1))
         clim = emb if self.cross is None else self.cross(s, x[:, :, CLIMATE])
-        return self.decoder(torch.cat([s, h.mean(1)[..., None, None].expand_as(s), clim], 1)), storage[:, 0], h
+        return self.decoder(torch.cat([s, h.mean(1)[..., None, None].expand_as(s), clim], 1), *skips), storage[:, 0], h
 
 
 def loss_fn(logits, y, valid, storage, hidden, balance, rain, area_mean, area_sd, physics, lam_p, lam_t, pos_weight):

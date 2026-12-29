@@ -28,7 +28,7 @@ out = dict(assumption=dict(years=len(years), tiles_with_variation=int(ok.sum()),
 np.savez(open(a.results / "tile_area_balance.cache", "wb"), years=years, area=area, balance=bal)
 te = Years(a.data, TEST); T = len(TEST)
 for f in sorted(a.results.glob("mfpit*.pth")):
-    net = MFPITRev("mfca" if "mfca" in f.name else "concat"); net.load_state_dict(torch.load(f, map_location="cpu")); net.eval()
+    net = MFPITRev(f.name.split("_")[1]); net.load_state_dict(torch.load(f, map_location="cpu")); net.eval()
     with torch.no_grad(): s = np.array([net.physics(torch.stack([te[i][0] for i in range(k, min(k + 40, len(te)))])[:, :, CLIMATE].mean(1))[1][:, 0].numpy() for k in range(0, len(te), 40)]).ravel()
     m = np.load(f.with_suffix(".npz")); p = np.array([(cut(m[str(y)] * te.d[y][3].numpy()).sum((1, 2)) / np.maximum(cut(te.d[y][3].numpy()).sum((1, 2)), 1)) for y in TEST])
     b = bal[-T:]; q = (p - mu) / sd
