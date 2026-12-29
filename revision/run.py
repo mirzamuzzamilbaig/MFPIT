@@ -58,8 +58,14 @@ def main():
     am, sd = torch.tensor(frac.mean(0)).float(), torch.tensor(np.maximum(frac.std(0), 0.01)).float()     # per-tile training climatology
     opt = torch.optim.AdamW(net.parameters(), 1e-4, weight_decay=1e-2)
     dl = DataLoader(tr, a.batch, shuffle=True, generator=torch.Generator().manual_seed(a.seed))
-    best, wait, hist, t0 = -1, 0, [], time.time()
-    for ep in range(a.epochs):
+    best, wait, hist, t0, keep, start = -1, 0, [], time.time(), None, 0
+    a.out.mkdir(parents=True, exist_ok=True); ck = a.out / f"{name}.resume"
+    if (a.out / f"{name}.json").exists(): return print(name, "already finished")
+    if ck.exists():                                             # continue a run that was interrupted
+        s = torch.load(ck, weights_only=False); net.load_state_dict(s["net"]); opt.load_state_dict(s["opt"]); dl.generator.set_state(s["gen"]); torch.set_rng_state(s["rng"])
+        best, wait, hist, keep, start = s["best"], s["wait"], s["hist"], s["keep"], len(s["hist"])
+    for ep in range(start, a.epochs):
+        if wait >= a.patience: break
         net.train(); tot = 0
         for x, y, v, b, t in dl:
             o = wrap(net, x)
@@ -68,17 +74,16 @@ def main():
         thr, iou = best_threshold(*pooled(predict(net, va, wrap), va)); hist.append((tot / len(dl), iou, thr))
         print(name, ep, hist[-1], f"{time.time() - t0:.0f}s", flush=True)
         if iou > best: best, wait, keep = iou, 0, (ep, thr, {k: w.clone() for k, w in net.state_dict().items()})
-        else:
-            wait += 1
-            if wait >= a.patience: break
-    net.load_state_dict(keep[2]); a.out.mkdir(parents=True, exist_ok=True)
+        else: wait += 1
+        tmp = ck.with_suffix(".tmp"); torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), gen=dl.generator.get_state(), rng=torch.get_rng_state(), best=best, wait=wait, hist=hist, keep=keep), tmp); tmp.replace(ck)
+    net.load_state_dict(keep[2])
     te = Years(a.data, [y for y in (*TEST, 2022, 2023) if (a.data / f"{y}.npz").exists()]); maps = predict(net, te, wrap)
     te.years = [y for y in TEST if y in maps]; p, y = pooled(maps, te); h = p > keep[1]
     m = dict(name=name, args={k: str(v) for k, v in vars(a).items()}, parameters=sum(q.numel() for q in net.parameters() if q.requires_grad),
              best_epoch=keep[0], epochs_run=len(hist), threshold=keep[1], val_iou=best, test_iou=float((h & y).sum() / (h | y).sum()),
              test_pr_auc=float(average_precision_score(y, p)), test_brier=float(((p - y) ** 2).mean()), history=hist)
     np.savez_compressed(a.out / f"{name}.npz", threshold=keep[1], **{str(k): q for k, q in maps.items()})
-    torch.save(keep[2], a.out / f"{name}.pth"); json.dump(m, open(a.out / f"{name}.json", "w"), indent=1); print(name, m["test_iou"], m["test_pr_auc"])
+    torch.save(keep[2], a.out / f"{name}.pth"); json.dump(m, open(a.out / f"{name}.json", "w"), indent=1); ck.unlink(missing_ok=True); print(name, m["test_iou"], m["test_pr_auc"])
 
 
 if __name__ == "__main__":

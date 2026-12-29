@@ -61,7 +61,7 @@ def main():
     flood = None
     if a.flood:
         with rasterio.open(a.flood) as d: fl, w21 = d.read(1), d.read(2)
-        every = np.ones(SHAPE); flood = {"water_or_flood_2022": ((fl + w21 >= .5).astype(float), every), "new_flood_only": ((fl >= .5).astype(float), (w21 < .5).astype(float))}
+        every = np.maximum(L[2021][1], (w21 >= .5)).astype(float); flood = {"water_or_flood_2022": ((fl + w21 >= .5).astype(float), every), "new_flood_only": ((fl >= .5).astype(float), ((w21 < .5) & (every > 0)).astype(float))}
     def change(p, t, y):                                        # does the map find the cells that differ from last year's label?
         v = (L[y][1] > 0) & (L[y - 1][1] > 0); h, now, was = (p > t)[v], L[y][0][v] > 0, L[y - 1][0][v] > 0
         d, r = h != was, now != was; tp = (d & r).sum()

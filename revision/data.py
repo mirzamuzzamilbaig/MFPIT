@@ -3,7 +3,7 @@
 Corrections:
   1. JRC YearlyHistory waterClass is 0 no data, 1 NOT water, 2 seasonal, 3 permanent. The label is the
      30 m share of classes 2 and 3 in each 1 km cell (revision/labels.py), water when it is at least half.
-     Cells where half or more of the area was not observed that year are masked.
+     Cells where half or more of the area was not observed that year, and open sea beyond the JRC maps, are masked.
   2. Rasters are 502 rows x 279 columns. They are read at native shape; the old code
      resampled them to 279 x 502, which squashed north-south and stretched east-west.
   3. Years without a JRC map (2022, 2023) get no label instead of a copy of 2021.
@@ -63,7 +63,8 @@ def raw_year(raw, year):
     lab = np.load(raw / "labels_30m.npz")
     if f"water_{year}" in lab:                                  # JRC ends in 2021; the 2022 and 2023 exports are copies
         w, g = lab[f"water_{year}"], lab[f"gap_{year}"]
-        label = ((w / np.maximum(1 - g, 1e-6) >= .5).astype("float32"), (g < .5).astype("float32"))
+        sea = np.isnan(x[:, 4]).all(0) & (w < .5)               # open sea outside the JRC maps: neither water nor land there
+        label = ((w / np.maximum(1 - g, 1e-6) >= .5).astype("float32"), ((g < .5) & ~sea).astype("float32"))
     return x, label, sorted(set(missing))
 
 
