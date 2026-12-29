@@ -62,19 +62,24 @@ def main():
     if a.flood:
         with rasterio.open(a.flood) as d: fl, w21 = d.read(1), d.read(2)
         every = np.ones(SHAPE); flood = {"water_or_flood_2022": ((fl + w21 >= .5).astype(float), every), "new_flood_only": ((fl >= .5).astype(float), (w21 < .5).astype(float))}
+    def change(p, t, y):                                        # does the map find the cells that differ from last year's label?
+        v = (L[y][1] > 0) & (L[y - 1][1] > 0); h, now, was = (p > t)[v], L[y][0][v] > 0, L[y - 1][0][v] > 0
+        d, r = h != was, now != was; tp = (d & r).sum()
+        return dict(f1=2 * tp / max(d.sum() + r.sum(), 1), precision=tp / max(d.sum(), 1), recall=tp / max(r.sum(), 1), changed_cells=int(r.sum()))
     table = {}
     for k, runs in preds.items():
         row = {"seeds": len(runs)}
         for y in TEST:
             s = [scores(m[y], t, *L[y]) for t, m in runs]; row[str(y)] = {q: [float(np.mean([i[q] for i in s])), float(np.std([i[q] for i in s], ddof=1)) if len(s) > 1 else None] for q in s[0]}
         row["iou_block_ci_first_run"] = boot([block_counts(runs[0][1][y], runs[0][0], *L[y]) for y in TEST])
+        row["change"] = {str(y): {q: float(np.mean([change(m[y], t, y)[q] for t, m in runs])) for q in ("f1", "precision", "recall", "changed_cells")} for y in TEST}
         if flood and all(2022 in m for _, m in runs):
             row["independent_2022"] = {}
             for name, (r, v) in flood.items():
                 s = [scores(m[2022], t, r, v) for t, m in runs]; row["independent_2022"][name] = {q: float(np.mean([i[q] for i in s])) for q in s[0]}
         table[k] = row
     json.dump(table, open(a.results / "summary.json", "w"), indent=1)
-    for k, r in table.items(): print(f"{k:45s} n={r['seeds']}", *(f"{y} IoU {r[str(y)]['iou'][0]:.4f}" for y in TEST), r["iou_block_ci_first_run"], {q: round(v["iou"], 4) for q, v in r.get("independent_2022", {}).items()})
+    for k, r in table.items(): print(f"{k:45s} n={r['seeds']}", *(f"{y} IoU {r[str(y)]['iou'][0]:.4f}" for y in TEST), r["iou_block_ci_first_run"], "change F1", *(round(v["f1"], 3) for v in r["change"].values()), {q: round(v["iou"], 4) for q, v in r.get("independent_2022", {}).items()})
 
 
 if __name__ == "__main__":

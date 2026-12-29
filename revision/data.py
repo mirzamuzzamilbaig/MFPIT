@@ -13,14 +13,14 @@ Corrections:
      cloud gaps in Sentinel-2) are treated as missing, not as measurements.
   6. The water balance is computed in mm before standardisation, not from z-scores.
 """
-import argparse, json
+import argparse, json, os
 from pathlib import Path
 import numpy as np, rasterio, torch
 
 ROOT = Path(__file__).resolve().parent.parent
 SHAPE = (502, 279)
 CHANNELS = ["NDWI", "MNDWI", "P", "ET", "tmmx", "tmmn", "soil", "R", "DEM", "slope", "VV", "VH", "radar_available"]
-TRAIN, VAL, TEST = range(2001, 2018), (2018, 2019), (2020, 2021)   # every one of these years has its own JRC map
+TRAIN, VAL, TEST = range(int(os.environ.get("FIRST_YEAR", 2001)), 2018), (2018, 2019), (2020, 2021)   # every one of these years has its own JRC map
 PATCH, STRIDE = 64, 32
 
 
