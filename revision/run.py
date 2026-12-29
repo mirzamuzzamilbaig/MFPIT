@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader
 from sklearn.metrics import average_precision_score
 HERE = Path(__file__).resolve().parent
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+HALF = DEV.type == "cpu" or torch.cuda.is_bf16_supported(including_emulation=False)
 sys.path[:0] = [str(HERE), str(HERE.parent / "models")]
 from data import Years, TILES, SHAPE, PATCH, TRAIN, VAL, TEST  # noqa: E402
 from model import MFPITRev, loss_fn                             # noqa: E402
@@ -17,7 +18,7 @@ from model import MFPITRev, loss_fn                             # noqa: E402
 
 def forward(net, wrap, x):
     """Half precision for the network, full precision for the loss."""
-    with torch.autocast(DEV.type, torch.bfloat16): o = wrap(net, x)
+    with torch.autocast(DEV.type, torch.bfloat16, enabled=HALF): o = wrap(net, x)
     return [i if i is None else i.float() for i in o]
 
 
