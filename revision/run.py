@@ -1,6 +1,6 @@
 """Train one configuration with one seed and save full-map probabilities.
 
-Every neural model gets the same optimiser, batch size, epoch cap, patience and loss, unless the option is the thing being tested.
+Uses a graphics card when PyTorch finds one. Every neural model gets the same optimiser, batch size, epoch cap, patience and loss, unless the option is the thing being tested.
   python revision/run.py --model mfpit --fusion concat --physics aux --seed 0
 """
 import argparse, json, random, sys, time
@@ -9,9 +9,16 @@ import numpy as np, torch
 from torch.utils.data import DataLoader
 from sklearn.metrics import average_precision_score
 HERE = Path(__file__).resolve().parent
+DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 sys.path[:0] = [str(HERE), str(HERE.parent / "models")]
 from data import Years, TILES, SHAPE, PATCH, TRAIN, VAL, TEST  # noqa: E402
 from model import MFPITRev, loss_fn                             # noqa: E402
+
+
+def forward(net, wrap, x):
+    """Half precision for the network, full precision for the loss."""
+    with torch.autocast(DEV.type, torch.bfloat16): o = wrap(net, x)
+    return [i if i is None else i.float() for i in o]
 
 
 def best_threshold(p, y):
@@ -25,7 +32,7 @@ def predict(net, ds, wrap):
     net.eval(); out = {y: np.zeros(SHAPE) for y in ds.years}; cnt = {y: np.zeros(SHAPE) for y in ds.years}; i = 0
     with torch.no_grad():
         for x, *_ in DataLoader(ds, 16):
-            for q in torch.sigmoid(wrap(net, x)[0]).numpy()[:, 0]:
+            for q in torch.sigmoid(forward(net, wrap, x.to(DEV))[0]).cpu().numpy()[:, 0]:
                 y, t = ds.idx[i]; r, c = TILES[t]; s = (slice(r, r + PATCH), slice(c, c + PATCH)); i += 1
                 out[y][s] += q; cnt[y][s] += 1
     return {y: (out[y] / cnt[y]).astype("float32") for y in out}
@@ -56,24 +63,26 @@ def main():
     pw = torch.tensor(min((1 - water) / water, 50.0))
     frac = np.array([[float((d[2] * d[3])[r:r + PATCH, c:c + PATCH].sum() / d[3][r:r + PATCH, c:c + PATCH].sum().clamp(min=1)) for r, c in TILES] for d in tr.d.values()])
     am, sd = torch.tensor(frac.mean(0)).float(), torch.tensor(np.maximum(frac.std(0), 0.01)).float()     # per-tile training climatology
+    net.to(DEV, memory_format=torch.channels_last); pw, am, sd = pw.to(DEV), am.to(DEV), sd.to(DEV)
     opt = torch.optim.AdamW(net.parameters(), 1e-4, weight_decay=1e-2)
     dl = DataLoader(tr, a.batch, shuffle=True, generator=torch.Generator().manual_seed(a.seed))
     best, wait, hist, t0, keep, start = -1, 0, [], time.time(), None, 0
     a.out.mkdir(parents=True, exist_ok=True); ck = a.out / f"{name}.resume"
     if (a.out / f"{name}.json").exists(): return print(name, "already finished")
     if ck.exists():                                             # continue a run that was interrupted
-        s = torch.load(ck, weights_only=False); net.load_state_dict(s["net"]); opt.load_state_dict(s["opt"]); dl.generator.set_state(s["gen"]); torch.set_rng_state(s["rng"])
+        s = torch.load(ck, weights_only=False, map_location="cpu"); net.load_state_dict(s["net"]); opt.load_state_dict(s["opt"]); dl.generator.set_state(s["gen"]); torch.set_rng_state(s["rng"])
         best, wait, hist, keep, start = s["best"], s["wait"], s["hist"], s["keep"], len(s["hist"])
     for ep in range(start, a.epochs):
         if wait >= a.patience: break
         net.train(); tot = 0
-        for x, y, v, b, t in dl:
-            o = wrap(net, x)
+        for q in dl:
+            x, y, v, b, t = (i.to(DEV) for i in q)
+            o = forward(net, wrap, x)
             l = loss_fn(o[0], y, v, o[1], o[2], b, x[:, :, 2].mean((-1, -2)), am[t], sd[t], a.physics, a.lam_p, a.lam_t, pw)
             opt.zero_grad(); l.backward(); opt.step(); tot += l.item()
         thr, iou = best_threshold(*pooled(predict(net, va, wrap), va)); hist.append((tot / len(dl), iou, thr))
         print(name, ep, hist[-1], f"{time.time() - t0:.0f}s", flush=True)
-        if iou > best: best, wait, keep = iou, 0, (ep, thr, {k: w.clone() for k, w in net.state_dict().items()})
+        if iou > best: best, wait, keep = iou, 0, (ep, thr, {k: w.detach().cpu().clone() for k, w in net.state_dict().items()})
         else: wait += 1
         tmp = ck.with_suffix(".tmp"); torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), gen=dl.generator.get_state(), rng=torch.get_rng_state(), best=best, wait=wait, hist=hist, keep=keep), tmp); tmp.replace(ck)
     net.load_state_dict(keep[2])
