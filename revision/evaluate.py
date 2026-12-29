@@ -3,7 +3,7 @@
 Years are the unit of independence: with two test years no p-value is reported. Intervals come from
 resampling non-overlapping 64 x 64 blocks and describe spatial variability within the test years only.
 """
-import argparse, json, re, sys
+import argparse, json, pickle, re, sys
 from collections import defaultdict
 from pathlib import Path
 import numpy as np, rasterio
@@ -17,7 +17,9 @@ BLOCK = np.add.outer(np.arange(SHAPE[0]) // 64 * 100, np.arange(SHAPE[1]) // 64)
 
 def scores(p, t, y, v):
     h, y, v = p > t, y > 0, v > 0
-    return dict(iou=(h & y & v).sum() / max(((h | y) & v).sum(), 1), precision=(h & y & v).sum() / max((h & v).sum(), 1),
+    q, o = p[v], y[v]; k = np.minimum((q * 10).astype(int), 9); n = np.bincount(k, minlength=10)
+    ece = np.abs(np.bincount(k, q, 10) - np.bincount(k, o, 10)).sum() / n.sum()
+    return dict(brier=((q - o) ** 2).mean(), ece=ece, area=h[v].mean(), iou=(h & y & v).sum() / max(((h | y) & v).sum(), 1), precision=(h & y & v).sum() / max((h & v).sum(), 1),
                 recall=(h & y & v).sum() / max((y & v).sum(), 1), pr_auc=average_precision_score(y[v], p[v]) if y[v].any() else np.nan)
 
 
@@ -53,7 +55,10 @@ def main():
         z = np.load(a.data / f"{y}.npz"); L[y] = (z["y"], z["valid"])
     preds = defaultdict(list)                                    # configuration -> [(threshold, {year: map})]
     n = sum(L[y][1] for y in TRAIN); clim = np.where(n > 0, sum(L[y][0] * L[y][1] for y in TRAIN) / np.maximum(n, 1), 0)
-    base = {"climatology": {y: clim for y in (*VAL, *TEST, 2022)}, "last_year": {y: L[y - 1][0] for y in (*VAL, *TEST, 2022)}, **tree_baselines(a.data, L, st)}
+    cache = a.results / "trees.cache"
+    if not cache.exists(): pickle.dump(tree_baselines(a.data, L, st), open(cache, "wb"))
+    trees = pickle.load(open(cache, "rb"))
+    base = {"climatology": {y: clim for y in (*VAL, *TEST, 2022)}, "last_year": {y: L[y - 1][0] for y in (*VAL, *TEST, 2022)}, **trees}
     for k, m in base.items():
         t = best_threshold(np.concatenate([m[y][L[y][1] > 0] for y in VAL]), np.concatenate([L[y][0][L[y][1] > 0] for y in VAL]) > 0)[0]; preds[k].append((t, m))
     for f in sorted(a.results.glob("*.npz")):
@@ -69,17 +74,19 @@ def main():
     table = {}
     for k, runs in preds.items():
         row = {"seeds": len(runs)}
+        ms = lambda s: {q: [float(np.mean([i[q] for i in s])), float(np.std([i[q] for i in s], ddof=1)) if len(s) > 1 else None, [float(i[q]) for i in s]] for q in s[0]}
         for y in TEST:
-            s = [scores(m[y], t, *L[y]) for t, m in runs]; row[str(y)] = {q: [float(np.mean([i[q] for i in s])), float(np.std([i[q] for i in s], ddof=1)) if len(s) > 1 else None] for q in s[0]}
+            s = [scores(m[y], t, *L[y]) for t, m in runs]; row[str(y)] = ms(s)
         row["iou_block_ci_first_run"] = boot([block_counts(runs[0][1][y], runs[0][0], *L[y]) for y in TEST])
-        row["change"] = {str(y): {q: float(np.mean([change(m[y], t, y)[q] for t, m in runs])) for q in ("f1", "precision", "recall", "changed_cells")} for y in TEST}
+        row["thresholds"] = [t for t, _ in runs]
+        row["change"] = {str(y): ms([change(m[y], t, y) for t, m in runs]) for y in TEST}
         if flood and all(2022 in m for _, m in runs):
             row["independent_2022"] = {}
             for name, (r, v) in flood.items():
-                s = [scores(m[2022], t, r, v) for t, m in runs]; row["independent_2022"][name] = {q: float(np.mean([i[q] for i in s])) for q in s[0]}
+                s = [scores(m[2022], t, r, v) for t, m in runs]; row["independent_2022"][name] = ms(s)
         table[k] = row
     json.dump(table, open(a.results / "summary.json", "w"), indent=1)
-    for k, r in table.items(): print(f"{k:45s} n={r['seeds']}", *(f"{y} IoU {r[str(y)]['iou'][0]:.4f}" for y in TEST), r["iou_block_ci_first_run"], "change F1", *(round(v["f1"], 3) for v in r["change"].values()), {q: round(v["iou"], 4) for q, v in r.get("independent_2022", {}).items()})
+    for k, r in table.items(): print(f"{k:45s} n={r['seeds']}", *(f"{y} IoU {r[str(y)]['iou'][0]:.4f}" for y in TEST), r["iou_block_ci_first_run"], "change F1", *(round(v["f1"][0], 3) for v in r["change"].values()), {q: round(v["iou"][0], 4) for q, v in r.get("independent_2022", {}).items()})
 
 
 if __name__ == "__main__":
