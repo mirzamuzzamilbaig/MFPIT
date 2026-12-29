@@ -1,14 +1,17 @@
 """Rebuild the MFPIT dataset from data/raw with the errors of models/preprocess.py corrected.
 
 Corrections:
-  1. JRC YearlyHistory waterClass is 0 no data, 1 NOT water, 2 seasonal, 3 permanent.
-     The label is therefore class >= 2, and class 0 is masked out (not counted as land).
+  1. JRC YearlyHistory waterClass is 0 no data, 1 NOT water, 2 seasonal, 3 permanent. The label is the
+     30 m share of classes 2 and 3 in each 1 km cell (revision/labels.py), water when it is at least half.
+     Cells where half or more of the area was not observed that year are masked.
   2. Rasters are 502 rows x 279 columns. They are read at native shape; the old code
      resampled them to 279 x 502, which squashed north-south and stretched east-west.
   3. Years without a JRC map (2022, 2023) get no label instead of a copy of 2021.
   4. Radar before 2017 is set to the channel mean (0 after z-scoring) and flagged by an
      availability channel, which takes the place of the JRC occurrence prior (never used).
-  5. The water balance is computed in mm before standardisation, not from z-scores.
+  5. Zeros written where a product has no value (MOD16 over water and desert, TerraClimate over the sea,
+     cloud gaps in Sentinel-2) are treated as missing, not as measurements.
+  6. The water balance is computed in mm before standardisation, not from z-scores.
 """
 import argparse, json
 from pathlib import Path
@@ -44,21 +47,23 @@ def raw_year(raw, year):
             return read(p, band)
         opt, b = (("modis_optical", (1, 2)) if year < 2017 else ("sentinel2", (7, 8)))
         x[m, 0], x[m, 1] = get(opt, opt, b[0]), get(opt, opt, b[1])
+        gap = (x[m, 0] == 0) & (x[m, 1] == 0); x[m, :2, gap] = np.nan
         x[m, 2] = get("chirps", "chirps")
-        x[m, 3] = get("modis_et", "modis_et") * 0.1             # MOD16 scale factor -> mm
+        et = get("modis_et", "modis_et"); x[m, 3] = np.where(et > 0, et, np.nan) * 0.1   # MOD16 scale factor -> mm
         for i in range(4):
             x[m, 4 + i] = get("terraclimate", "terraclimate", i + 1) * (0.1 if i < 3 else 1.0)
+        x[m, 4:8, x[m, 4] == 0] = np.nan                        # sea
         if year >= 2017:
             x[m, 10], x[m, 11] = get("sar", "sar", 1), get("sar", "sar", 2)
     x[:, 8] = read(raw / "dem/MFPIT_raw_dem_static.tif")
     x[:, 9] = read(raw / "dem/MFPIT_raw_slope_static.tif")
-    x[:, 12] = float(year >= 2017)
+    x[:, 12] = np.isfinite(x[:, 10]).any((-1, -2))[:, None, None]     # month by month: some 2017 months have no radar file
     x[~np.isfinite(x)] = np.nan
     label = None
-    p = raw / f"jrc_water/MFPIT_raw_jrc_water_{year}.tif"
-    if year <= 2021:                                            # later files are copies of 2021
-        c = np.nan_to_num(read(p), nan=0)
-        label = ((c >= 2).astype("float32"), (c >= 1).astype("float32"))
+    lab = np.load(raw / "labels_30m.npz")
+    if f"water_{year}" in lab:                                  # JRC ends in 2021; the 2022 and 2023 exports are copies
+        w, g = lab[f"water_{year}"], lab[f"gap_{year}"]
+        label = ((w / np.maximum(1 - g, 1e-6) >= .5).astype("float32"), (g < .5).astype("float32"))
     return x, label, sorted(set(missing))
 
 
