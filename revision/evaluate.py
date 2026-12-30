@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np, rasterio
 from sklearn.metrics import average_precision_score
 HERE = Path(__file__).resolve().parent; sys.path.insert(0, str(HERE))
-from data import TRAIN, VAL, TEST, SHAPE   # noqa: E402
+from data import TRAIN, VAL, TEST, SHAPE, Years   # noqa: E402
 from run import best_threshold             # noqa: E402
 
 BLOCK = np.add.outer(np.arange(SHAPE[0]) // 64 * 100, np.arange(SHAPE[1]) // 64)
@@ -33,10 +33,12 @@ def boot(cs, n=1000, seed=0):
     return np.percentile(s[:, 0] / np.maximum(s[:, 1], 1), [2.5, 97.5]).round(4).tolist()
 
 
-def tree_baselines(data, L, st, seed, n=200000):
+def tree_baselines(data, L, st, seed, n=200000, mean_climate=False):
     from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+    clim = sum(d[0][:, 2:8] for d in Years(data, TRAIN).d.values()).numpy() / len(TRAIN) if mean_climate else None
     def feats(y, sel=None):
         x = np.load(data / f"{y}.npz")["x"]; x = np.nan_to_num((x - np.array(st["mean"])[None, :, None, None]) / np.array(st["std"])[None, :, None, None]).astype("float32")
+        if mean_climate: x[:, 2:8] = clim
         x = x.reshape(156, -1).T; return x if sel is None else x[sel]
     r = np.random.default_rng(seed); X, Y = [], []
     for y in TRAIN:
@@ -49,14 +51,15 @@ def tree_baselines(data, L, st, seed, n=200000):
 
 def main():
     a = argparse.ArgumentParser(); a.add_argument("--data", type=Path, default=HERE.parent / "data/revised"); a.add_argument("--results", type=Path, default=HERE / "results")
-    a.add_argument("--flood", type=Path, help="reference_2022_1km.tif (TU Wien Sentinel-1 flood fraction, JRC 2021 water fraction)"); a = a.parse_args()
+    a.add_argument("--flood", type=Path, help="reference_2022_1km.tif (TU Wien Sentinel-1 flood fraction, JRC 2021 water fraction)")
+    a.add_argument("--mean_climate", action="store_true", help="fit the tree models with the monthly mean climate"); a = a.parse_args()
     st = json.load(open(a.data / "stats.json")); L = {}
     for y in (*TRAIN, *VAL, *TEST):
         z = np.load(a.data / f"{y}.npz"); L[y] = (z["y"], z["valid"])
     preds = defaultdict(list)                                    # configuration -> [(threshold, {year: map})]
     n = sum(L[y][1] for y in TRAIN); clim = np.where(n > 0, sum(L[y][0] * L[y][1] for y in TRAIN) / np.maximum(n, 1), 0)
     cache = a.results / "trees.cache"
-    if not cache.exists(): pickle.dump([tree_baselines(a.data, L, st, i) for i in range(3)], open(cache, "wb"))
+    if not cache.exists(): pickle.dump([tree_baselines(a.data, L, st, i, mean_climate=a.mean_climate) for i in range(3)], open(cache, "wb"))
     trees = pickle.load(open(cache, "rb"))
     base = {"climatology": {y: clim for y in (*VAL, *TEST, 2022)}, "last_year": {y: L[y - 1][0] for y in (*VAL, *TEST, 2022)}}
     for k, m in [*base.items(), *[(k, m) for t in trees for k, m in t.items()]]:
