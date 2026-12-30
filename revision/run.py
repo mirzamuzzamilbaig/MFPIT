@@ -50,12 +50,16 @@ def main():
     A("--model", choices=("mfpit", "unet", "cnnlstm"), default="mfpit"); A("--fusion", choices=("skip", "concat", "mfca"), default="skip")
     A("--physics", choices=("none", "aux", "coupled"), default="aux"); A("--lam_p", type=float, default=0.1); A("--lam_t", type=float, default=0.1)
     A("--batch", type=int, default=8); A("--epochs", type=int, default=20); A("--lr", type=float, default=5e-4); A("--seed", type=int, default=0)
+    A("--climdrop", type=float, default=0.0, help="chance that a training sample gets the monthly mean climate; 1 = always, also in use")
     A("--minutes", type=float, default=1e9, help="stop after the last epoch that fits; the next call continues"); A("--threads", type=int, default=0); a = a.parse_args()
     if a.threads: torch.set_num_threads(a.threads)
     random.seed(a.seed); np.random.seed(a.seed); torch.manual_seed(a.seed)
     if a.model != "mfpit": a.physics, a.lam_t = "none", 0.0
-    name = f"{a.model}_{a.fusion if a.model == 'mfpit' else '-'}_{a.physics}_lp{a.lam_p if a.physics != 'none' else 0}_lt{a.lam_t}_b{a.batch}_s{a.seed}"
+    name = f"{a.model}_{a.fusion if a.model == 'mfpit' else '-'}_{a.physics}_lp{a.lam_p if a.physics != 'none' else 0}_lt{a.lam_t}_b{a.batch}{f'_cd{a.climdrop:g}' if a.climdrop else ''}_s{a.seed}"
     tr, va = Years(a.data, TRAIN), Years(a.data, VAL)
+    clim = sum(d[0][:, 2:8] for d in tr.d.values()) / len(tr.d) if a.climdrop else None     # monthly mean of each cell over the training years
+    if a.climdrop == 1:
+        for d in va.d.values(): d[0][:, 2:8] = clim
     if a.model == "mfpit": net, wrap = MFPITRev(a.fusion), lambda n, x: n(x)
     else:
         from baselines.unet_baseline import UNet; from baselines.cnn_lstm_baseline import CNNLSTM
@@ -83,15 +87,21 @@ def main():
         for k, q in enumerate(dl):
             for g in opt.param_groups: g["lr"] = rate(ep * len(dl) + k)
             x, y, v, b, t = (i.to(DEV) for i in q)
+            rain = x[:, :, 2].mean((-1, -2))
+            for i in (torch.rand(len(x)) < a.climdrop).nonzero()[:, 0].tolist() if a.climdrop else ():
+                r, c = TILES[int(t[i])]; x[i, :, 2:8] = clim[..., r:r + PATCH, c:c + PATCH]
             o = forward(net, wrap, x)
-            l = loss_fn(o[0], y, v, o[1], o[2], b, x[:, :, 2].mean((-1, -2)), am[t], sd[t], a.physics, a.lam_p, a.lam_t, pw)
+            l = loss_fn(o[0], y, v, o[1], o[2], b, rain, am[t], sd[t], a.physics, a.lam_p, a.lam_t, pw)
             opt.zero_grad(); l.backward(); opt.step(); tot += l.item()
         thr, iou = best_threshold(*pooled(predict(net, va, wrap), va)); hist.append((tot / len(dl), iou, thr))
         print(name, ep, hist[-1], f"{time.time() - t0:.0f}s", flush=True)
         if iou > best: best, keep = iou, (ep, thr, {k: w.detach().cpu().clone() for k, w in net.state_dict().items()})
         tmp = ck.with_suffix(".tmp"); torch.save(dict(net=net.state_dict(), opt=opt.state_dict(), gen=dl.generator.get_state(), rng=torch.get_rng_state(), best=best, hist=hist, keep=keep), tmp); tmp.replace(ck)
     net.load_state_dict(keep[2])
-    te = Years(a.data, [y for y in (*TEST, 2022, 2023) if (a.data / f"{y}.npz").exists()]); maps = predict(net, te, wrap)
+    te = Years(a.data, [y for y in (*TEST, 2022, 2023) if (a.data / f"{y}.npz").exists()])
+    if a.climdrop == 1:
+        for d in te.d.values(): d[0][:, 2:8] = clim
+    maps = predict(net, te, wrap)
     te.years = [y for y in TEST if y in maps]; p, y = pooled(maps, te); h = p > keep[1]
     m = dict(name=name, args={k: str(v) for k, v in vars(a).items()}, parameters=sum(q.numel() for q in net.parameters() if q.requires_grad),
              best_epoch=keep[0], epochs_run=len(hist), threshold=keep[1], val_iou=best, test_iou=float((h & y).sum() / (h | y).sum()),
