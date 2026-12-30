@@ -21,3 +21,8 @@ The 2022 scores are not computed before this choice.
 
 Then the chosen treatment is applied in the same way to U-Net and CNN-LSTM (three seeds each), and also to the tree models if it
 only changes the inputs (clip). All are scored on 2020, 2021 and 2022. The result is reported whether or not it helps.
+
+## Choice (30 Dec 2026, before scoring 2022)
+
+"mean" has the highest score (0.883; drop + clip 0.876, clip 0.875, base 0.869, drop 0.869), also on the real climate alone (0.883 against 0.877).
+Addition to the plan: the tree models are also refitted with this treatment, because it is cheap and makes the comparison complete.
